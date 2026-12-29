@@ -35,6 +35,11 @@ switch:
     name: Main Power
   - id: !extend allow_scheduled_recirc
     name: Allow Recirculation
+  # Logs every RS-485 frame (tag navien.raw) for packet_monitor.py
+  - platform: navien
+    navien: navien_main
+    type: raw_capture
+    name: "${friendly_name} Packet Logging"
 
 logger:
   level: INFO
