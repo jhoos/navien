@@ -37,7 +37,7 @@ light:
     internal: true
     pin: GPIO35
     num_leds: 1
-    rgb_order: GRB
+    channel_colors: GRB
     chipset: WS2812
   - platform: status_led
     id: atom_status_led
