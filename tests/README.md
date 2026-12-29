@@ -7,6 +7,12 @@ supporting AddressSanitizer and UndefinedBehaviorSanitizer (Clang or GCC):
 ./tests/run.sh
 ```
 
+The packet monitor has its own check, which only needs Python:
+
+```sh
+python3 tests/packet_monitor.py
+```
+
 Set `CXX` to select a compiler executable. The runner normally enables both
 sanitizers. On Darwin 27.0 with the default system compiler, it uses only
 UndefinedBehaviorSanitizer because the installed AddressSanitizer runtime can

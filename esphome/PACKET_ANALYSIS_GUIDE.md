@@ -9,32 +9,54 @@ This guide describes how to use Claude to interactively analyze Navien water hea
 Location: `packet_monitor.py`
 
 **What it does:**
-- Reads ESPHome packet logs from stdin
-- Parses known packet structures (WATER_STATUS, GAS_STATUS, control commands)
-- Reports ONLY changes in unknown/undefined bytes
+- Reads ESPHome logs with raw RS-485 frames from stdin (log tag `navien.raw`)
+- Reports ONLY changes in unknown/undefined bytes of the status packets
+- Names every control command, both those this device sent (`SENT`, from `TX` lines) and those of another controller such as a NaviLink (`RECEIVED`, from `RX` lines)
 - Dumps unknown control commands in full
-- Silently ignores known control commands and checksum changes
+- Reports frames with a bad length or checksum, and leaves them out of the comparison
+- Passes all other log lines through, including stray bytes between frames
 
-**Known Packet Types:**
-1. **WATER_STATUS** (41 bytes, dir=0x50, type=0x50)
-   - Contains: temperatures, flow rate, system power, recirculation status
+It reads the payload field names from `components/navien/navien_proto.h`: a field is unknown as long as its name starts with `unknown`. Once a field is named there, the monitor stops reporting it. `exhaust_temp` and `dhw_boiler_set_temp` are only understood on the NHB-H, so on other models they are reported as unknown.
+
+**Packet types:**
+1. **WATER_STATUS** (41 bytes, direction=0x90, dst=0x50)
+   - Contains: temperatures, flow rate, system power, recirculation status, error code
    - Many unknown fields we're trying to reverse engineer
 
-2. **GAS_STATUS** (49 bytes, dir=0x50, type=0x0F)
+2. **GAS_STATUS** (49 bytes, direction=0x90, dst=0x0F)
    - Contains: gas usage, temperatures, version info
    - Also has unknown fields
 
-3. **Control Commands** (dir=0x0F, type=0x50)
-   - Known: TURN_ON, TURN_OFF, HOT_BUTTON_PRESS/RELEASE, RECIRC_ON, SET_TEMP, NAVILINK_PRESENT
+3. **Control Commands** (src=0x0F, dst=0x50, direction=0x10)
+   - Known: TURN_ON, TURN_OFF, SET_DHW_TEMP, SET_SH_TEMP, HOT_BUTTON, RECIRC_ON, RECIRC_OFF, RELEASE, NAVILINK_PRESENT
+   - One packet can carry several settings at once, e.g. `TURN_ON + RECIRC_ON`
+   - This device resends a command until the unit confirms it, so one action can show up several times
    - Unknown commands are dumped in full
 
-**Usage:**
+**Usage** (from the `esphome` folder, with the "Packet Logging" switch on):
 ```bash
 # Run interactively
-esphome logs navien-esphome-atom-s3-lite-esp32.yml --device 172.16.10.190 | python3 packet_monitor.py
+esphome logs my-navien-esphome.yml | python3 packet_monitor.py
 
 # Or from saved logs
-cat logfile.txt | python3 packet_monitor.py
+python3 packet_monitor.py < logfile.txt
+```
+
+`--verbose` logs every packet, `--no-gas` and `--no-water` hide one of the status packets.
+
+If the device was flashed with an API encryption key, use the config that has that key for `esphome logs`.
+
+**Example** (an NPE water status packet, then a command from this device):
+```
+[I][navien.raw]: RX 482113: F7 05 50 50 90 22 42 00 00 25 49 5C 5B 53 00 00 00 00 00 00 88 C2 00 20 02 00 00 00 21 03 99 08 00 02 00 00 00 00 00 00 87
+[I][navien.raw]: TX 482152: F7 05 0F 50 10 0C 4F 00 0A 00 00 00 00 00 00 00 00 00 CE
+```
+gives
+```
+🆕 NEW PACKET: WATER_STATUS (src=0x50, len=41)
+   Full: F7 05 50 50 90 22 42 00 ...
+
+✅ CONTROL COMMAND SENT: TURN_ON
 ```
 
 ## Interactive Analysis Workflow with Claude
@@ -47,7 +69,7 @@ cat logfile.txt | python3 packet_monitor.py
 
 Claude will run:
 ```bash
-esphome logs navien-esphome-atom-s3-lite-esp32.yml --device 172.16.10.190 | python3 packet_monitor.py
+esphome logs my-navien-esphome.yml | python3 packet_monitor.py
 ```
 as a background task.
 
@@ -75,11 +97,9 @@ Claude: Let me check what the monitor saw...
 [Claude checks background task output]
 
 Claude: "I see these changes in WATER_STATUS:
-- unknown_10: 0x14 → 0x46 (dec: 20 → 70)
-- water_flow: 0x00 → 0x18 (3.2 GPM)
-- unknown_19 in GAS_STATUS: Started counting down from 0x5E
+- unknown_28: 0x21 → 0x22 (dec: 33 → 34)
 
-Hypothesis: unknown_10 might track water demand or valve state"
+Hypothesis: unknown_28 might be the low byte of a counter that goes up with each use"
 ```
 
 ### Commands for Claude
@@ -105,24 +125,25 @@ Hypothesis: unknown_10 might track water demand or valve state"
 - **Recirculation status:** NPE reflects recirc mode changes in system_status; NCB does not
 - **system_power bit 5:** On NCB, corresponds to internal pump running state, not just mode
 
-**Recommendation from PR #23:** Use GAS packet byte 21 (unknown_20) bit 0 for units detection, as it's consistent across all tested units.
+**Recommendation from PR #23 (now done):** Use GAS packet byte 21 (system_status_2) bit 0 for units detection, as it's consistent across all tested units.
 
 ---
 
 ### WATER_STATUS Packet (41 bytes)
 
-**Structure from navien_proto.h (WATER_DATA):**
+**Structure (WATER_DATA in navien_proto.h, which is what counts):**
 ```
-Bytes 0-5:   Header (marker, unknown_0x05, direction, packet_type, unknown_0x90, len)
+Bytes 0-5:   Header (packet_marker, sys_type, src, dst, direction, len)
 Byte 6:      unknown_06
 Byte 7:      unknown_07
 Byte 8:      heating_mode (DEVICE_HEATING_MODE enum)
 Byte 9:      system_power (bitmask - see below)
 Byte 10:     operating_state (OPERATING_STATE enum)
-Byte 11:     set_temp (target temperature in °C)
-Byte 12:     outlet_temp (outlet water temperature in °C)
-Byte 13:     inlet_temp (inlet water temperature in °C)
-Bytes 14-16: unknown_14, unknown_15, unknown_16
+Byte 11:     dhw_set_temp (target temperature, half degrees Celsius)
+Byte 12:     outlet_temp (outlet water temperature, half degrees Celsius)
+Byte 13:     inlet_temp (inlet water temperature, half degrees Celsius)
+Bytes 14-15: error_code (lo/hi)
+Byte 16:     error_level
 Byte 17:     operating_capacity (% utilization)
 Byte 18:     water_flow (raw value, use flow2lpm/flow2gpm to convert)
 Bytes 19-23: unknown_19, unknown_20, unknown_21, unknown_22, unknown_23
@@ -132,7 +153,10 @@ Byte 27:     boiler_active (boolean)
 Bytes 28-31: unknown_28-31 (counters, pinned to 255 on NCB-H)
 Byte 32:     unknown_32
 Byte 33:     recirculation_enabled (MODE-DEPENDENT bitmask)
-Bytes 34-39: unknown_34-39
+Byte 34:     unknown_34
+Byte 35:     exhaust_temp (NHB-H only)
+Bytes 36-38: unknown_36-38
+Byte 39:     dhw_boiler_set_temp (NHB-H only)
 Byte 40:     checksum
 ```
 
@@ -245,34 +269,36 @@ In HotButton mode:
 
 **Unknown fields still to investigate:**
 - Bytes 6-7: unknown_06, unknown_07
-- Bytes 14-16: unknown_14, unknown_15, unknown_16
 - Bytes 19-23: unknown_19-23 (0x00 on NPE, various values on NCB-H)
 - Bytes 25-26: unknown_25, unknown_26
 - Bytes 28-31: unknown_28-31 (counters, pinned to 255 on NCB-H models)
 - Byte 32: unknown_32
-- Bytes 34-39: unknown_34-39
+- Bytes 34, 36-38: unknown_34, unknown_36-38
+- Bytes 35 and 39 on models other than the NHB-H
 
 ---
 
 ### GAS_STATUS Packet (49 bytes)
 
-**Structure from navien_proto.h (GAS_DATA):**
+**Structure (GAS_DATA in navien_proto.h, which is what counts):**
 ```
 Bytes 0-5:   Header
-Byte 6:      unknown_00 (0x45 on NCB-H)
-Byte 7:      unknown_01 (0x00)
+Byte 6:      unknown_06 (0x45 on NCB-H)
+Byte 7:      unknown_07 (0x00)
 Byte 8:      device_type (DEVICE_TYPE enum)
-Byte 9:      unknown_03 (0x01 on NCB-H)
-Bytes 10-11: controller_version (lo/hi)
-Bytes 12-13: panel_version (lo/hi)
-Byte 14:     set_temp (target temperature in °C)
+Byte 9:      unknown_09 (0x01 on NCB-H)
+Byte 10:     controller_version
+Byte 11:     unknown_11
+Byte 12:     panel_version
+Byte 13:     sh_set_temp (space heating setpoint, half degrees Celsius)
+Byte 14:     dhw_set_temp (target temperature, half degrees Celsius)
 Byte 15:     outlet_temp
 Byte 16:     inlet_temp
 Byte 17:     sh_outlet_temp (space heating outlet - combi models)
 Byte 18:     sh_return_temp (space heating return - combi models)
-Byte 19:     unknown_18 (0x9E on NCB-H)
+Byte 19:     outdoor_temp (sign-magnitude, whole degrees Celsius; 0x9E without a probe)
 Byte 20:     heat_capacity (varies during operation)
-Byte 21:     unknown_20 (0x21 on NCB-H, 0x05 elsewhere)
+Byte 21:     system_status_2 (units and HotButton flags)
 Bytes 22-23: current_gas (lo/hi)
 Bytes 24-25: cumulative_gas (lo/hi)
 Bytes 26-27: unknown_26, unknown_27 (0x00)
@@ -308,9 +334,8 @@ Byte 48:     checksum
 | 14 | NVW | NVW |
 | 15 | CAS_NVW | CAS NVW |
 
-**Bytes 10-13 (versions)**
-- controller_version: Firmware version (lo * 256 + hi format)
-- panel_version: Panel firmware version
+**Bytes 10 and 12 (versions)**
+- controller_version and panel_version: two decimal digits, major and minor, e.g. 12 is version 1.2
 
 **Bytes 17-18 (space heating temps - combi models only)**
 - sh_outlet_temp: Space heating supply temperature
@@ -320,10 +345,10 @@ Byte 48:     checksum
 - Varies based on boiler cycling while operating
 - Indicates current heat output level
 
-**Byte 21 (unknown_20) - Units & HotButton Flags** ✅ NEW from PR #23
+**Byte 21 (system_status_2) - Units & HotButton Flags** (from PR #23)
 | Bit | Mask | Description |
 |-----|------|-------------|
-| 0 | 0x01 | Units: 0=imperial (°F), 1=metric (°C) - **CONSISTENT across all units!** |
+| 0 | 0x01 | Units: 1=imperial (°F), 0=metric (°C) - **consistent across all tested units** |
 | 2 | 0x04 | HotButton mode enabled (observed on NPE-240A2) |
 
 **RECOMMENDATION:** Use this byte's bit 0 for units detection since it's consistent across all tested unit types, unlike the water packet's system_status byte which varies by model.
@@ -334,8 +359,6 @@ Cross-unit test results:
 | NPE-240A2 | 0x01 | 0x00 |
 | NCB-240-130H | 0x21 | 0x20 |
 | 240A | 0x01 | 0x00 |
-
-Note: Bit 0 consistently indicates: 0=metric, 1=imperial (inverted from what you might expect)
 
 **Bytes 28-29 (days_since_install)**
 - Total days since unit installation
@@ -352,7 +375,7 @@ Note: Bit 0 consistently indicates: 0=metric, 1=imperial (inverted from what you
 **Bytes 40-41 (cumulative_sh_usage_hours)**
 - Cumulative space heating usage in hours (combi models)
 
-**Byte 47 (unknown_46) - Recirculation Mirror** ✅ NEW from PR #23
+**Byte 46 (unknown_46) - Recirculation Mirror** (from PR #23)
 | Bit | Mask | Description |
 |-----|------|-------------|
 | 0 | 0x01 | Mirrors water system_power bit 5 (scheduled recirculation on/off) |
@@ -362,11 +385,10 @@ Observed on NPE-240A2: When scheduled recirculation modes are active, this bit i
 **Note:** This behavior was not observed on NCB-240-130H during testing - recirculation setting changes had no material effect on this byte.
 
 **Unknown fields still to investigate:**
-- Bytes 6-7, 9: unknown_00, unknown_01, unknown_03
-- Byte 19: unknown_18
+- Bytes 6-7, 9, 11: unknown_06, unknown_07, unknown_09, unknown_11
 - Bytes 26-27: unknown_26, unknown_27
 - Bytes 32-35: unknown_32-35
-- Bytes 42-46: unknown_42-46
+- Bytes 42-47: unknown_42-47
 
 ---
 
@@ -399,14 +421,7 @@ Observed on NPE-240A2: When scheduled recirculation modes are active, this bit i
 
 All control commands follow pattern: `F7 05 0F 50 10 [len] [data...] [checksum]`
 
-**Previously known commands (suppressed by monitor):**
-- TURN_ON, TURN_OFF
-- HOT_BUTTON_PRESS, HOT_BUTTON_RELEASE
-- RECIRC_ON
-- SET_TEMP
-- NAVILINK_PRESENT
-
-**Newly decoded commands:**
+The setting bytes of the 0x4F command (power, setpoints, flags) are described in `navien_proto.h`, above `CMD_POWER_ON`.
 
 #### Weekly Schedule Control (Command Type 0x4F)
 
@@ -450,7 +465,7 @@ F7 05 0F 50 10 0C 4F 00 00 00 00 10 00 00 00 00 00 00 C0
 - Schedule start triggers brief recirculation test cycle
 - During scheduled recirc: `water_status` bit 3 (0x08) sets, transient fields activate
 
-**NOTE:** The recirculation mode (Scheduled vs Hot Button) is indicated by **byte 25 (system_status) bit 1**: 1=Scheduled mode, 0=Hot Button mode.
+**NOTE:** The recirculation mode (Scheduled vs Hot Button) is indicated by **byte 24 (system_status) bit 1**: 1=Scheduled mode, 0=Hot Button mode.
 
 **Command breakdown:**
 - Header: `F7 05 0F 50 10` (standard control command)
@@ -473,22 +488,29 @@ F7 05 0F 50 10 0C 4F 00 00 00 00 10 00 00 00 00 00 00 C0
 ## ESPHome Configuration
 
 **Device:** M5Stack Atom S3 Lite (ESP32-S3)
-**Config file:** `navien-esphome-atom-s3-lite-esp32.yml`
+**Config file:** `my-navien-esphome.yml`
 
 **Packet Logging Control:**
-- Switch in Home Assistant: "Packet logging"
-- Turn ON: Sets navien.link log level to INFO (packets visible)
-- Turn OFF: Sets navien.link log level to WARN (packets hidden)
+- Switch in Home Assistant: "Packet Logging", the component's `raw_capture` switch
+- Turn ON: every frame received or sent is logged at INFO under the tag `navien.raw`
+- Turn OFF: no frames are logged. The switch is always off after a restart
+- On a `logger: level: DEBUG` build, frames are always logged, and the monitor reads those lines too
 
-**To see logs:**
-```bash
-esphome logs navien-esphome-atom-s3-lite-esp32.yml --device 172.16.10.190
+To add the switch to another config:
+```yaml
+switch:
+  - platform: navien
+    navien: navien_main
+    type: raw_capture
+    name: "Packet Logging"
 ```
+
+The log format is described in [doc/combi_boilers.md](../doc/combi_boilers.md#capturing-frames-from-a-model-that-isnt-verified-yet).
 
 ## Troubleshooting
 
 **No packets appearing:**
-- Check that "Packet logging" switch is ON in Home Assistant
+- Check that the "Packet Logging" switch is ON in Home Assistant
 - Verify ESPHome device is connected and communicating
 - Check UART connection to Navien unit
 
@@ -511,8 +533,8 @@ esphome logs navien-esphome-atom-s3-lite-esp32.yml --device 172.16.10.190
 
 2. ✅ **~~Fix POWER_ON_OFF_MASK~~** - **SOLVED in PR #23**: Should be 0x01, not 0x05
 
-3. ✅ **~~Decode GAS unknown_20 (byte 21)~~** - **SOLVED in PR #23**:
-   - Bit 0: Units flag (0=imperial, 1=metric) - consistent across all unit types
+3. ✅ **~~Decode GAS system_status_2 (byte 21)~~** - **SOLVED in PR #23**:
+   - Bit 0: Units flag (1=imperial, 0=metric) - consistent across all unit types
    - Bit 2: HotButton enabled (on NPE-240A2)
 
 4. **Differentiate byte 8 bit 5 vs byte 27 bit 0**: Both appear to track hot water tap/appliance demand and are aligned in observed testing (both set when tap open, both clear during recirc). There must be a subtle difference in meaning we haven't discerned yet. Possibilities:
@@ -525,17 +547,16 @@ esphome logs navien-esphome-atom-s3-lite-esp32.yml --device 172.16.10.190
 ### Medium Priority
 6. **Document unit-specific protocol differences**: PR #23 revealed significant differences between NPE and NCB units. Need systematic testing across more unit types.
 
-7. **Implement units detection using GAS byte 21**: Per PR #23 recommendation, switch from system_status to GAS unknown_20 bit 0 for reliable cross-unit units detection.
+7. ✅ **~~Implement units detection using GAS byte 21~~** - done in `NavienDevice::on_gas()`
 
 ### Low Priority
-8. **Map remaining unknown fields**: Many fields (unknown_14, 15, 20-24, 25, 26, 32, 34-39) have shown no changes during testing. May require specific conditions or features to activate.
+8. **Map remaining unknown fields**: Many fields (water bytes 19-23, 25, 26, 32, 34-39) have shown no changes during testing. May require specific conditions or features to activate.
 
 ## Files Reference
 
 - `packet_monitor.py` - The monitoring script
 - `components/navien/navien_proto.h` - C++ packet structure definitions
-- `navien-base.yml` - Base ESPHome config with packet logging switch
-- `navien-esphome-atom-s3-lite-esp32.yml` - Device-specific config
+- `my-navien-esphome.yml` - Device config with the packet logging switch
 - `CLAUDE.md` - ESPHome API reference for code development
 - This file - Guide for packet analysis sessions
 
